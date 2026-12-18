@@ -1,13 +1,13 @@
 <template>
   <q-page class="q-pa-md">
     <div class="row items-center q-mb-md">
-      <q-btn 
-        flat 
-        round 
-        dense 
-        icon="arrow_back" 
-        @click="goBack" 
-        class="q-mr-sm" 
+      <q-btn
+        flat
+        round
+        dense
+        icon="arrow_back"
+        @click="goBack"
+        class="q-mr-sm"
       >
         <q-tooltip>Go Back</q-tooltip>
       </q-btn>
@@ -15,7 +15,6 @@
     </div>
 
     <q-form ref="myForm" @submit="saveAll" class="q-gutter-y-md">
-      
       <q-select
         v-model="selectedList"
         :options="userLists"
@@ -29,22 +28,100 @@
       <BarcodeScanner ref="scannerRef" @detected="onProductDetected" />
 
       <div v-if="scannedBarcode" class="flex justify-center q-mt-sm">
-        <q-btn 
-          flat 
-          color="grey-7" 
-          icon="refresh" 
-          label="Clear / Rescan" 
-          @click="resetPage" 
+        <q-btn
+          flat
+          color="grey-7"
+          icon="refresh"
+          label="Clear / Rescan"
+          @click="resetPage"
         />
       </div>
 
       <q-card v-if="scannedBarcode || productExists" flat bordered>
         <q-card-section class="q-gutter-y-md">
-          
           <div :class="isEanValid ? 'text-positive' : 'text-negative'" class="text-subtitle2">
-            Barcode: {{ scannedBarcode }} 
+            Barcode: {{ scannedBarcode }}
             <q-icon :name="isEanValid ? 'check_circle' : 'warning'" />
             <span v-if="!isEanValid" class="q-ml-xs">(Invalid barcode check digit)</span>
+          </div>
+
+          <div v-if="isLookingUp" class="row items-center q-gutter-x-sm text-primary text-caption">
+            <q-spinner-dots size="20px" />
+            <span>Buscando informações nas bases abertas...</span>
+          </div>
+          <div v-else-if="lookupSource" class="text-caption text-positive">
+            <q-icon name="cloud_done" class="q-mr-xs" />
+            Informações sugeridas por {{ lookupSource }} (você pode editar)
+          </div>
+          <div v-else-if="lookupNotFound" class="text-caption text-grey-7">
+            <q-icon name="info" class="q-mr-xs" />
+            Produto não encontrado nas bases abertas. Preencha manualmente.
+          </div>
+
+          <!-- Product Photo Preview & Manual Upload Controls -->
+          <div class="q-gutter-y-sm">
+            <div v-if="activePhotoPreview" class="photo-preview-wrapper bg-grey-1 rounded-borders">
+              <q-img
+                :src="activePhotoPreview"
+                fit="contain"
+                style="max-height: 180px; width: 100%"
+              />
+            </div>
+
+            <div v-if="!productExists" class="row q-col-gutter-xs items-center">
+              <div class="col-auto">
+                <q-btn
+                  outline
+                  dense
+                  no-caps
+                  size="sm"
+                  color="primary"
+                  icon="photo_camera"
+                  label="Tirar foto"
+                  @click="triggerCameraInput"
+                />
+              </div>
+              <div class="col-auto">
+                <q-btn
+                  outline
+                  dense
+                  no-caps
+                  size="sm"
+                  color="primary"
+                  icon="photo_library"
+                  label="Galeria"
+                  @click="triggerGalleryInput"
+                />
+              </div>
+              <div v-if="manualPhotoPreviewUrl || lookupImageUrl" class="col-auto">
+                <q-btn
+                  flat
+                  dense
+                  no-caps
+                  size="sm"
+                  color="negative"
+                  icon="delete"
+                  label="Remover foto"
+                  @click="clearSelectedPhoto"
+                />
+              </div>
+            </div>
+
+            <input
+              ref="cameraInputRef"
+              type="file"
+              accept="image/*"
+              capture="environment"
+              class="hidden"
+              @change="onManualPhotoSelected"
+            />
+            <input
+              ref="galleryInputRef"
+              type="file"
+              accept="image/*"
+              class="hidden"
+              @change="onManualPhotoSelected"
+            />
           </div>
 
           <q-input
@@ -81,7 +158,7 @@
 
           <q-btn
             label="Save Product"
-            type="submit" 
+            type="submit"
             color="primary"
             class="full-width"
             :loading="isSaving"
@@ -100,7 +177,8 @@ import { useAuthStore } from 'src/stores/auth'
 import { useQuasar } from 'quasar'
 import BarcodeScanner from 'src/components/BarcodeScanner.vue'
 import { isValidGtinCheckDigit } from 'src/utils/barcode'
-import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router' // Adicione o hook
+import { compressImageFile } from 'src/utils/image'
+import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
 
 const $q = useQuasar()
 const authStore = useAuthStore()
@@ -113,6 +191,17 @@ const scannedBarcode = ref('')
 const productExists = ref(false)
 const isSaving = ref(false)
 const markets = ref([])
+
+// Open DB Lookup & Photo State
+const isLookingUp = ref(false)
+const lookupSource = ref('')
+const lookupImageUrl = ref('')
+const lookupNotFound = ref(false)
+const existingImagePath = ref('')
+const manualPhotoFile = ref(null)
+const manualPhotoPreviewUrl = ref('')
+const cameraInputRef = ref(null)
+const galleryInputRef = ref(null)
 
 const productForm = ref({
   name: '',
@@ -127,25 +216,99 @@ const router = useRouter()
 // Validação EAN-8, UPC-A e EAN-13
 const isEanValid = computed(() => isValidGtinCheckDigit(scannedBarcode.value))
 
-const scannerRef = ref(null)
+const activePhotoPreview = computed(
+  () => manualPhotoPreviewUrl.value || lookupImageUrl.value || existingImagePath.value || ''
+)
 
+const scannerRef = ref(null)
 const myForm = ref(null)
 
-// Função que verifica se o formulário foi tocado
 const hasUnsavedChanges = computed(() => {
-  // Retorna verdadeiro se o nome foi preenchido ou se um preço foi digitado
   return (scannedBarcode.value && scannedBarcode.value.length > 0) ||
-         productForm.value.name.length > 0 || 
+         productForm.value.name.length > 0 ||
          (productForm.value.price > 0 && productForm.value.price !== null) ||
-         productForm.value.market_id !== null
+         productForm.value.market_id !== null ||
+         manualPhotoFile.value !== null
 })
 
-// Função para o alerta nativo do navegador (Refresh/Fechar aba)
 const handleBeforeUnload = (event) => {
   if (hasUnsavedChanges.value && !isSaving.value) {
-    // Cancela o evento e mostra o alerta padrão do navegador
     event.preventDefault()
-    event.returnValue = '' 
+    event.returnValue = ''
+  }
+}
+
+function revokeManualPreview() {
+  if (manualPhotoPreviewUrl.value) {
+    URL.revokeObjectURL(manualPhotoPreviewUrl.value)
+    manualPhotoPreviewUrl.value = ''
+  }
+}
+
+function clearLookupAndPhotoState() {
+  isLookingUp.value = false
+  lookupSource.value = ''
+  lookupImageUrl.value = ''
+  lookupNotFound.value = false
+  existingImagePath.value = ''
+  manualPhotoFile.value = null
+  revokeManualPreview()
+}
+
+function triggerCameraInput() {
+  if (cameraInputRef.value) {
+    cameraInputRef.value.value = ''
+    cameraInputRef.value.click()
+  }
+}
+
+function triggerGalleryInput() {
+  if (galleryInputRef.value) {
+    galleryInputRef.value.value = ''
+    galleryInputRef.value.click()
+  }
+}
+
+function onManualPhotoSelected(event) {
+  const file = event.target.files?.[0]
+  if (!file) return
+  revokeManualPreview()
+  manualPhotoFile.value = file
+  manualPhotoPreviewUrl.value = URL.createObjectURL(file)
+}
+
+function clearSelectedPhoto() {
+  manualPhotoFile.value = null
+  revokeManualPreview()
+  lookupImageUrl.value = ''
+}
+
+async function lookupOpenDatabases(barcode) {
+  isLookingUp.value = true
+  lookupSource.value = ''
+  lookupNotFound.value = false
+
+  try {
+    const res = await api.get(`/products/lookup/${barcode}`)
+    if (scannedBarcode.value !== barcode) return
+
+    if (res.data?.found) {
+      lookupSource.value = res.data.source || 'Open Food Facts'
+      if (!productForm.value.name && res.data.suggested_name) {
+        productForm.value.name = res.data.suggested_name
+      }
+      if (!manualPhotoFile.value && res.data.image_url) {
+        lookupImageUrl.value = res.data.image_url
+      }
+    } else {
+      lookupNotFound.value = true
+    }
+  } catch (err) {
+    console.warn('Open DB lookup failed:', err)
+  } finally {
+    if (scannedBarcode.value === barcode) {
+      isLookingUp.value = false
+    }
   }
 }
 
@@ -170,15 +333,20 @@ async function loadInitialData() {
 }
 
 function onProductDetected(data) {
+  clearLookupAndPhotoState()
   scannedBarcode.value = data.barcode || data.product.barcode
   productExists.value = data.exists
 
   if (data.exists) {
     productForm.value.name = data.product.name
     productForm.value.product_id = data.product.id
+    existingImagePath.value = data.product.image_path || ''
   } else {
     productForm.value.name = ''
     productForm.value.product_id = null
+    if (isEanValid.value) {
+      lookupOpenDatabases(scannedBarcode.value)
+    }
   }
 }
 
@@ -194,9 +362,25 @@ async function saveAll() {
     if (!productExists.value) {
       const prodRes = await api.post('/products/', {
         name: productForm.value.name,
-        barcode: scannedBarcode.value
+        barcode: scannedBarcode.value,
+        image_url: manualPhotoFile.value ? null : (lookupImageUrl.value || null)
       })
       productId = prodRes.data.id
+
+      if (manualPhotoFile.value) {
+        try {
+          const compressed = await compressImageFile(manualPhotoFile.value)
+          const formData = new FormData()
+          formData.append('file', compressed)
+          await api.post(`/products/${productId}/image`, formData)
+        } catch (imgErr) {
+          console.warn('Product saved, but manual image upload failed:', imgErr)
+          $q.notify({
+            color: 'warning',
+            message: 'Produto salvo, mas não foi possível enviar a foto.'
+          })
+        }
+      }
     }
 
     // 2. Preço (Opcional)
@@ -209,7 +393,7 @@ async function saveAll() {
       })
     }
 
-    // 3. Lista (Opcional) - Protegido para não disparar erro no Catch principal
+    // 3. Lista (Opcional)
     if (selectedList.value?.id) {
       try {
         await api.post('/lists/items', {
@@ -218,15 +402,12 @@ async function saveAll() {
           quantity: 1
         })
       } catch (listErr) {
-        console.warn("Product saved, but failed to add to list", listErr)
+        console.warn('Product saved, but failed to add to list', listErr)
       }
     }
 
     $q.notify({ color: 'positive', message: 'Product saved successfully!' })
-    
-    // IMPORTANTE: Limpeza total
     resetPage()
-
   } catch (error) {
     console.error(error)
     $q.notify({ color: 'negative', message: 'Failed to save product' })
@@ -237,18 +418,14 @@ async function saveAll() {
 
 onMounted(() => {
   loadInitialData()
-  // Ativa a proteção do navegador ao montar a página
   window.addEventListener('beforeunload', handleBeforeUnload)
 })
 
-// Interceptador de navegação
 onBeforeRouteLeave((to, from, next) => {
-  // Se houver mudanças e não estivermos no processo de salvar...
   if (hasUnsavedChanges.value && !isSaving.value) {
     $q.dialog({
       title: 'Unsaved Changes',
       message: 'You have started filling out the product data. Are you sure you want to leave and discard these changes?',
-      // cancel: true,
       persistent: true,
       ok: {
         label: 'Discard',
@@ -261,48 +438,55 @@ onBeforeRouteLeave((to, from, next) => {
         flat: true
       }
     }).onOk(() => {
-      next() // Permite a navegação
+      next()
     }).onCancel(() => {
-      next(false) // Cancela a navegação
+      next(false)
     })
   } else {
-    next() // Navega normalmente se estiver vazio ou salvando
+    next()
   }
 })
 
 onBeforeUnmount(() => {
-  // Remove a proteção ao sair para não afetar outras páginas
   window.removeEventListener('beforeunload', handleBeforeUnload)
+  revokeManualPreview()
 })
 
 function resetPage() {
-  // 1. Limpa a variável que controla a exibição do card
   scannedBarcode.value = ''
-  
-  // 2. Reseta o formulário
+  clearLookupAndPhotoState()
+
   productForm.value = {
     name: '',
     price: 0,
     market_id: null,
     product_id: null
   }
-  
+
   productExists.value = false
-  
-  // 3. Se o seu componente BarcodeScanner tiver um método de reset, 
+
   if (scannerRef.value) {
     scannerRef.value.reset()
   }
 
-  // 4. Limpa validações do formulário
   if (myForm.value) {
     myForm.value.resetValidation()
   }
 }
 
 function goBack() {
-  // Navega para a página anterior no histórico do navegador
-  router.back() 
+  router.back()
+}
+</script>
+
+<style scoped>
+.photo-preview-wrapper {
+  overflow: hidden;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  padding: 6px;
 }
 
-</script>
+.hidden {
+  display: none;
+}
+</style>
